@@ -1,0 +1,100 @@
+"""Full multi-process pipeline tests (real processes, real shared memory)."""
+
+import socket
+import threading
+import time
+
+import numpy as np
+import pytest
+
+from vrtcap.config import Config, SyntheticConfig
+from vrtcap.pipeline import Pipeline
+from vrtcap.query import QueryError, VrtCapClient
+from vrtcap.query.engine import PS
+from vrtcap.sim import SyntheticSource, run_udp_sender
+
+
+def free_udp_ports(n):
+    socks = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(n)]
+    for s in socks:
+        s.bind(("127.0.0.1", 0))
+    ports = [s.getsockname()[1] for s in socks]
+    for s in socks:
+        s.close()
+    return ports
+
+
+def make_config(tmp_path, shm_name, receiver, n_ports=4):
+    return Config(
+        ports=free_udp_ports(n_ports),
+        bind_address="127.0.0.1",
+        receiver=receiver,
+        ports_per_parser=2,
+        socket_rcvbuf_bytes=4 * 1024 * 1024,
+        raw_ring_slots=4096,
+        history_seconds=1.0,
+        query_socket=str(tmp_path / "q.sock"),
+        shm_prefix=shm_name,
+        synthetic=SyntheticConfig(channel_offsets_samples=[0, 100, 1500, 2199]),
+    )
+
+
+def check_aligned(cap, cfg):
+    m = cap.meta
+    assert m.sample_rate_hz == pytest.approx(cfg.synthetic.sample_rate_hz, rel=1e-6)
+    fs = cfg.synthetic.sample_rate_hz
+    start_ps = (m.start_s - cfg.synthetic.epoch_s) * PS + m.start_frac_ps
+    want = SyntheticSource.expected_samples(cfg.synthetic, round(start_ps * fs / PS), m.n_samples)
+    for i in range(len(m.channels)):
+        ok = np.ones(m.n_samples, bool)
+        for a, b in m.gaps[i]:
+            ok[a:b] = False
+        assert ok.mean() > 0.95
+        np.testing.assert_array_equal(cap.samples[i][ok], want[ok])
+
+
+def wait_for_data(client, seconds, timeout=10):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            st = client.status()
+            if all(c["packets_in_history"] > seconds * 10_000 for c in st["channels"]):
+                return st
+        except QueryError:
+            pass
+        if time.monotonic() > deadline:
+            raise TimeoutError(st)
+        time.sleep(0.1)
+
+
+def test_synthetic_pipeline(tmp_path, shm_name):
+    cfg = make_config(tmp_path, shm_name, "synthetic")
+    with Pipeline(cfg) as pipe, VrtCapClient(cfg.query_socket) as client:
+        wait_for_data(client, 0.3)
+        with client.get_last(0.2) as cap:
+            assert cap.samples.shape == (4, 4_400_000, 2)
+            check_aligned(cap, pipe.config)
+        stats = pipe.stats()
+        assert all(s.parse_errors == 0 and s.ring_drops == 0 for s in stats)
+
+
+def test_socket_pipeline_with_udp_sender(tmp_path, shm_name):
+    cfg = make_config(tmp_path, shm_name, "socket")
+    cfg.synthetic.epoch_s = int(time.time())
+    stop = threading.Event()
+    with Pipeline(cfg) as pipe, VrtCapClient(cfg.query_socket) as client:
+        sender = threading.Thread(
+            target=run_udp_sender, args=(cfg,), kwargs={"stop_event": stop}, daemon=True
+        )
+        sender.start()
+        try:
+            wait_for_data(client, 0.3, timeout=15)
+            with client.get_last(0.2, channels=[2, 0]) as cap:
+                assert cap.channels == [2, 0]
+                check_aligned(cap, cfg)
+                iq = cap.iq(1)
+                assert iq.dtype == np.complex64 and abs(iq[0]) > 0
+        finally:
+            stop.set()
+            sender.join()
+        assert sum(s.received for s in pipe.stats()) > 0

@@ -1,0 +1,8 @@
+# Run the full pipeline with generated packets (no network needed):
+#   uv run vrtcap run -c config/synthetic.toml
+receiver = "synthetic"
+history_seconds = 2.0
+query_socket = "/tmp/vrtcap.sock"
+
+[synthetic]
+channel_offsets_samples = [0, 100, 250, 1000, 1500, 7, 2199, 1100]

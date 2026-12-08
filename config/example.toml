@@ -1,0 +1,31 @@
+# vrtcap configuration. Every key is optional; defaults are shown.
+
+# One UDP port per radio channel. Channel index = position in this list.
+ports = [50000, 50001, 50002, 50003, 50004, 50005, 50006, 50007]
+bind_address = "0.0.0.0"
+
+# Receiver backend: "socket" (real NIC) or "synthetic" (generated in-process).
+receiver = "socket"
+ports_per_receiver = 1       # one receiver process per port
+ports_per_parser = 4         # two parser processes for 8 ports
+socket_rcvbuf_bytes = 67108864   # needs net.core.rmem_max >= this
+
+max_packet_bytes = 9216      # jumbo frames (9000 B MTU -> 8972 B UDP payload)
+raw_ring_slots = 8192        # per port; ~0.8 s of slack at 10k packets/s
+
+history_seconds = 4.0        # ~360 MB per channel per second at 9 KB packets
+expected_packets_per_second = 10000
+payload_format = "int16_iq_be"   # or "int16_iq_le"
+# sample_rate_hz = 22000000      # default: estimated from packet timestamps
+
+query_socket = "/tmp/vrtcap.sock"
+shm_prefix = "vrtcap"
+stats_interval_s = 5.0
+
+[synthetic]
+sample_rate_hz = 22000000
+samples_per_packet = 2200    # 10k packets/s per channel
+tone_bin = 7
+amplitude = 8000
+# Shift each channel's packet boundaries to exercise alignment:
+channel_offsets_samples = [0, 100, 250, 1000, 1500, 7, 2199, 1100]
