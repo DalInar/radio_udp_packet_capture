@@ -69,8 +69,10 @@ class _Handler(socketserver.StreamRequestHandler):
             self._send({"ok": False, "error": f"{type(e).__name__}: {e}"})
             return
         nbytes = max(1, int(np.prod(plan.shape)) * 2)
-        name = f"{q.prefix}_res_{uuid.uuid4().hex[:12]}"
+        # The PID in the name lets `vrtcap cleanup` spot results orphaned by a crash.
+        name = f"{q.prefix}_{os.getpid()}_res_{uuid.uuid4().hex[:12]}"
         shm = shared_memory.SharedMemory(name=name, create=True, size=nbytes, track=False)
+        q._track_result(name)
         try:
             out = np.ndarray(plan.shape, dtype=np.int16, buffer=shm.buf)
             meta = q.engine.fill_aligned(plan, out)
@@ -93,7 +95,7 @@ class _Handler(socketserver.StreamRequestHandler):
                 self.connection.settimeout(None)
         finally:
             shm.close()
-            shm.unlink()
+            q._release_result(name)
 
 
 class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -113,6 +115,11 @@ class QueryServer:
     ):
         self.socket_path = socket_path
         self.prefix = prefix
+        # Result segments handed to clients but not yet unlinked. Handler threads
+        # are daemons, so if the server shuts down right after a query, a handler
+        # may never reach its own unlink; close() unlinks whatever is left here.
+        self._results: set[str] = set()
+        self._results_lock = threading.Lock()
         self.stores = {ch: HistoryStore.attach(n) for ch, n in store_names.items()}
         self.engine = QueryEngine(self.stores, sample_rate_hz)
         self.ports = ports or {}
@@ -141,7 +148,11 @@ class QueryServer:
                 info["latest_tsf"] = int(rows["tsf"][-1])
                 info["stream_id"] = int(rows["stream_id"][-1])
             chans.append(info)
-        return {"channels": chans, "sample_rate_hz": self.engine.sample_rate_hz}
+        return {
+            "channels": chans,
+            "sample_rate_hz": self.engine.sample_rate_hz,
+            "is_complex": self.engine.is_complex,
+        }
 
     def serve(self, stop_event, ready_event=None) -> None:
         t = threading.Thread(
@@ -157,8 +168,25 @@ class QueryServer:
             t.join()
             self.close()
 
+    def _track_result(self, name: str) -> None:
+        with self._results_lock:
+            self._results.add(name)
+
+    def _release_result(self, name: str) -> None:
+        """Unlink a result segment, exactly once (handler and close() may race)."""
+        with self._results_lock:
+            if name not in self._results:
+                return
+            self._results.discard(name)
+        try:
+            os.unlink(f"/dev/shm/{name}")
+        except FileNotFoundError:
+            pass
+
     def close(self) -> None:
         self._server.server_close()
+        for name in list(self._results):
+            self._release_result(name)
         if os.path.exists(self.socket_path):
             os.unlink(self.socket_path)
         for s in self.stores.values():

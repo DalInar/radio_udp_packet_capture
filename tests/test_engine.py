@@ -59,7 +59,8 @@ def expected(cfg, meta):
     start_ps = (meta.start_s - EPOCH) * PS + meta.start_frac_ps
     start_sample = start_ps * FS // PS
     assert start_sample * PS // FS == start_ps  # window starts exactly on a sample
-    return SyntheticSource.expected_samples(cfg, start_sample, meta.n_samples)
+    comps = 2 if meta.is_complex else 1
+    return SyntheticSource.expected_samples(cfg, start_sample, meta.n_samples, comps)
 
 
 def test_channels_line_up_despite_offset_packets(setup):
@@ -178,3 +179,60 @@ def test_byte_order_mismatch_is_counted_and_hinted(shm_name, caplog):
     finally:
         ring.close()
         store.close()
+
+
+@pytest.mark.parametrize("spp", [200, 201], ids=["even", "odd_padded"])
+@pytest.mark.parametrize("payload_dtype", [">i2", "<i2"])
+def test_real_samples(shm_name, spp, payload_dtype):
+    """Real int16 samples, including odd-length packets whose last 16 bits are
+    padding announced by the class ID's pad bit count."""
+    cfg = SyntheticConfig(
+        sample_rate_hz=spp * 10_000,
+        samples_per_packet=spp,
+        tone_bin=3,
+        channel_offsets_samples=[0, 77],
+        epoch_s=EPOCH,
+    )
+    fmt_kw = dict(payload_dtype=payload_dtype, components=1)
+    stores = {}
+    try:
+        for ch in range(2):
+            ring = RawRing.create(f"{shm_name}_r{ch}", 512, 2048)
+            store = stores[ch] = HistoryStore.create(f"{shm_name}_h{ch}", 512, 1024, ch, 1, 1)
+            src = SyntheticSource(cfg, ch, **fmt_kw)
+            assert (src._class_id is not None) == (spp % 2 == 1)
+            for k in range(300):
+                n = src.write_into(ring.payload_views[ring.try_acquire()], k)
+                ring.commit(n, ch, 0)
+            ChannelParser(ring, store, payload_dtype).process(1000)
+            ring.close()
+            rows = store.snapshot_index()
+            assert set(rows["n_samples"].tolist()) == {spp}  # padding not counted as a sample
+        engine = QueryEngine(stores, sample_rate_hz=None)
+        assert not engine.is_complex
+        out, meta = engine.get_aligned(0.01)
+        assert not meta.is_complex and out.shape == (2, spp * 100, 1)
+        assert meta.sample_rate_hz == pytest.approx(spp * 10_000)
+        assert meta.gaps == [[], []]
+        want = SyntheticSource.expected_samples(
+            cfg,
+            ((meta.start_s - EPOCH) * PS + meta.start_frac_ps) * cfg.sample_rate_hz // PS,
+            meta.n_samples,
+            1,
+        )
+        np.testing.assert_array_equal(out[0], want)
+        np.testing.assert_array_equal(out[1], want)
+    finally:
+        for s in stores.values():
+            s.close()
+
+
+def test_mixed_real_and_complex_stores_rejected(shm_name):
+    a = HistoryStore.create(f"{shm_name}_a", 8, 8, 0, 1, components=2)
+    b = HistoryStore.create(f"{shm_name}_b", 8, 8, 1, 2, components=1)
+    try:
+        with pytest.raises(ValueError, match="disagree on sample format"):
+            QueryEngine({0: a, 1: b})
+    finally:
+        a.close()
+        b.close()

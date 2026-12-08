@@ -69,14 +69,19 @@ from vrtcap.query import VrtCapClient
 
 with VrtCapClient("/tmp/vrtcap.sock") as client:
     with client.get_last(2.0) as cap:  # or channels=[0, 3]
-        cap.samples  # int16 (channels, samples, 2), zero-copy view
-        x = cap.iq(0)  # complex64 copy of the first returned channel
+        cap.samples  # int16, zero-copy view: (channels, samples, 2) complex I/Q,
+        #              or (channels, samples) for real data
+        cap.is_complex  # which of the two you got
+        x = cap.values(0)  # copy of the first returned channel:
+        #                    complex64 (complex data) or float32 (real data)
         cap.meta.sample_rate_hz, cap.meta.start_s, cap.meta.start_frac_ps
         cap.meta.gaps  # per channel: [(start, stop), ...] zero-filled ranges
 ```
 
 `cap.samples` maps the server's result buffer directly and is only valid
-inside the `with` block. Use `.copy()` or `.iq()` to keep data beyond that.
+inside the `with` block. Use `.copy()` or `.values()` to keep data beyond that.
+`cap.iq()` also returns complex64, but raises `TypeError` on a real capture,
+so code that expects I/Q fails loudly instead of misreading real data.
 
 ## Configuration
 
@@ -90,7 +95,7 @@ See `config/example.toml`. The key settings:
 | `history_seconds` | 4.0 | ~360 MB per channel per second at 9 KB packets |
 | `header_byte_order` | `big` | `little` for radios that send header words little-endian |
 | `word64_order` | `msw_first` | order of the two 32-bit words in TSF / class ID |
-| `payload_format` | `int16_iq_be` | also `int16_iq_le`, `int16_qi_le`, `int16_qi_be` |
+| `payload_format` | `int16_iq_be` | complex: `int16_iq_be`, `int16_iq_le`, `int16_qi_le`, `int16_qi_be`; real: `int16_real_be`, `int16_real_le` |
 | `sample_rate_hz` | estimated | set it explicitly once known (required for sample-count TSF) |
 
 ### Byte order
@@ -118,8 +123,41 @@ How to tell which you have, with the radio streaming:
   shows up at +f, not −f, in an FFT of `cap.iq(0)`. Swapping I and Q mirrors
   the spectrum.
 
+### Real or complex samples
+
+The sample format is global: every channel is real or every channel is
+complex, set by `payload_format`. Real formats store one int16 per sample
+instead of two, so a packet of the same size holds twice as many samples.
+Memory per packet, and therefore per second of `history_seconds`, stays the
+same. Each history store records its format in its header, and the query
+server refuses to start if they disagree.
+
+VITA 49 pads payloads to whole 32-bit words, so a real packet with an odd
+number of samples ends with 16 bits of padding. The parser reads the pad bit
+count from the packet's class ID when there is one. Without a class ID it
+can't tell padding from data, and assumes there is no padding. If your radio
+sends odd-length real packets *without* a class ID, every packet would gain
+one bogus zero sample, which also skews the estimated sample rate. In that
+case set `sample_rate_hz` explicitly and ask for a config override of the pad
+size. Even sample counts, or packets with a class ID, are unaffected.
+
+### Shared memory and `vrtcap cleanup`
+
 History lives in `/dev/shm`, so make sure it is large enough. Docker's default
 is only 64 MB (`--shm-size`).
+
+A normal shutdown removes every segment. If the capture is killed hard
+(`kill -9`, the out-of-memory killer), its segments can stay in `/dev/shm`,
+holding RAM until reboot. A new run won't reuse them, but it warns at start-up
+if it finds any. To free them:
+
+```bash
+uv run vrtcap cleanup --dry-run   # list vrtcap segments and whether their owner is alive
+uv run vrtcap cleanup             # remove the ones whose owning process is gone
+```
+
+Segments are named `<shm_prefix>_<pid>_...`, and only those whose process
+has exited are removed, so it's safe to run while a capture is running.
 
 ## Host tuning for the real radio
 
@@ -157,9 +195,11 @@ the target machine.
 * Only signal data packets (types 0/1) are stored. Context packets are counted
   (`non_signal_packets`) and skipped; `vita49.py` is the place to add them.
   They could also provide the sample rate instead of estimating it.
-* Payload is assumed to be 16-bit I/Q. Confirm the Quartz data packet format
-  (word order, byte order, packing) and set `header_byte_order`,
-  `word64_order` and `payload_format` (see "Byte order" above).
+* Payload samples are 16-bit, real or complex. Confirm the Quartz data packet
+  format (real or complex, byte order, word order, packing) and set
+  `header_byte_order`, `word64_order` and `payload_format` (see "Byte order"
+  above). Once context packets are parsed, their payload-format field could
+  set these automatically.
 * If the socket receiver starts dropping packets, the next steps are
   `recvmmsg` through a small C extension, then io_uring or AF_XDP, each as a
   new receiver backend.

@@ -2,9 +2,9 @@
 
 Every packet is parsed as it arrives: the VITA 49.2 header and trailer are
 decoded, the payload is converted from wire byte order into the channel's
-int16 I/Q history, and packet-count discontinuities are flagged. One parser
-process can serve several ports (``ports_per_parser``); each port's history is
-written by exactly one parser.
+int16 history (I/Q pairs, or single values for real data), and packet-count
+discontinuities are flagged. One parser process can serve several ports
+(``ports_per_parser``); each port's history is written by exactly one parser.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ class ChannelParser:
 
     def process(self, max_n: int = BATCH) -> int:
         ring, store, fmt = self.ring, self.store, self.header_format
+        bits_per_sample = 16 * store.components
         n = ring.pending(max_n)
         for k in range(n):
             length, _port, rx_ns, view = ring.entry(k)
@@ -61,10 +62,14 @@ class ChannelParser:
                 flags |= FLAG_SEQ_GAP
                 store.bump(H_SEQ_GAPS)
             self.last_count = h.packet_count
+            # Payloads are padded to whole 32-bit words; the class ID's pad bit
+            # count (when present) says how much of the last word is padding.
+            # This matters for real data with an odd number of samples.
+            data_bits = h.payload_length * 8 - h.pad_bits
             store.append(
                 view,
                 h.payload_offset,
-                h.payload_length // 4,
+                max(0, data_bits) // bits_per_sample,
                 self.payload_dtype,
                 rx_ns=rx_ns,
                 tsi=h.tsi,

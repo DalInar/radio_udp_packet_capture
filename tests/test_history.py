@@ -46,3 +46,32 @@ def test_truncation(shm_name):
         assert rows["n_samples"][0] == 2 and rows["flags"][0] & 2
     finally:
         store.close()
+
+
+def test_real_store(shm_name):
+    store = HistoryStore.create(
+        shm_name, capacity=4, max_samples=6, channel=0, port=1, components=1
+    )
+    reader = HistoryStore.attach(shm_name)
+    try:
+        assert reader.components == 1 and reader.samples.shape == (4, 6, 1)
+        assert HistoryStore.nbytes(4, 6, 1) < HistoryStore.nbytes(4, 6, 2)
+        vals = np.array([1, -2, 3, -4, 5], dtype=">i2")
+        store.append(
+            vals.tobytes(),
+            0,
+            5,
+            ">i2",
+            rx_ns=0,
+            tsi=0,
+            tsf=0,
+            tsi_type=0,
+            tsf_type=0,
+            stream_id=0,
+            pkt_count=0,
+            swap_iq=True,
+        )  # ignored: real
+        assert reader.samples[0, :5, 0].tolist() == [1, -2, 3, -4, 5]
+    finally:
+        reader.close()
+        store.close()

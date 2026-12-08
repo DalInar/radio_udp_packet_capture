@@ -9,15 +9,30 @@ from pathlib import Path
 
 from .vita49 import HeaderFormat
 
-#: payload_format -> (numpy dtype of each 16-bit value, Q comes before I).
+
+@dataclass(frozen=True)
+class PayloadFormat:
+    dtype: str  # numpy dtype of each 16-bit value on the wire
+    components: int  # values per sample: 2 = complex (I, Q), 1 = real
+    swap_iq: bool = False  # complex only: Q comes before I on the wire
+
+    @property
+    def is_complex(self) -> bool:
+        return self.components == 2
+
+
 PAYLOAD_FORMATS = {
-    "int16_iq_be": (">i2", False),  # VITA 49 standard: big-endian, I then Q
-    "int16_iq_le": ("<i2", False),  # little-endian 16-bit values, I then Q
+    # Complex samples
+    "int16_iq_be": PayloadFormat(">i2", 2),  # VITA 49 standard: big-endian, I then Q
+    "int16_iq_le": PayloadFormat("<i2", 2),  # little-endian 16-bit values, I then Q
     # Each 32-bit sample word (I in the high half, Q in the low half) byte-
     # swapped as a whole, as a little-endian CPU/FPGA writing words would:
     # on the wire that is Q (little-endian) then I (little-endian).
-    "int16_qi_le": ("<i2", True),
-    "int16_qi_be": (">i2", True),
+    "int16_qi_le": PayloadFormat("<i2", 2, swap_iq=True),
+    "int16_qi_be": PayloadFormat(">i2", 2, swap_iq=True),
+    # Real samples: one int16 per sample
+    "int16_real_be": PayloadFormat(">i2", 1),
+    "int16_real_le": PayloadFormat("<i2", 1),
 }
 
 WORD64_ORDERS = {"msw_first": True, "lsw_first": False}
@@ -88,15 +103,23 @@ class Config:
 
     @property
     def max_samples_per_packet(self) -> int:
-        return self.max_packet_bytes // 4
+        return self.max_packet_bytes // (2 * self.payload.components)
+
+    @property
+    def payload(self) -> PayloadFormat:
+        return PAYLOAD_FORMATS[self.payload_format]
 
     @property
     def payload_dtype(self) -> str:
-        return PAYLOAD_FORMATS[self.payload_format][0]
+        return self.payload.dtype
 
     @property
     def payload_swap_iq(self) -> bool:
-        return PAYLOAD_FORMATS[self.payload_format][1]
+        return self.payload.swap_iq
+
+    @property
+    def payload_components(self) -> int:
+        return self.payload.components
 
     @property
     def header_format(self) -> HeaderFormat:

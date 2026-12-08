@@ -116,8 +116,11 @@ class SignalHeader:
     tsi: int
     tsf: int
     payload_offset: int
-    payload_length: int
+    payload_length: int  # bytes, whole 32-bit words (includes any padding)
     trailer: int | None
+    #: Padding bits at the end of the payload, from the class ID's pad bit
+    #: count field (0 when the packet has no class ID).
+    pad_bits: int = 0
 
 
 def parse_signal_header(
@@ -126,7 +129,8 @@ def parse_signal_header(
     """Parse the header (and trailer) of a signal data packet in ``buf``.
 
     ``length`` is the number of valid bytes received; it defaults to ``len(buf)``.
-    The payload is not copied: use ``payload_offset``/``payload_length``.
+    The payload is not copied: use ``payload_offset``/``payload_length``. Its
+    last ``pad_bits`` bits are padding, not data.
     """
     if length is None:
         length = len(buf)
@@ -186,11 +190,22 @@ def parse_signal_header(
         packet_size_bytes=size_bytes,
         stream_id=stream_id,
         class_id=class_id,
+        pad_bits=(class_id >> 59) if class_id is not None else 0,
         tsi=tsi,
         tsf=tsf,
         payload_offset=off,
         payload_length=end - off,
         trailer=trailer,
+    )
+
+
+def class_id_word(oui: int, info_class: int = 0, packet_class: int = 0, pad_bits: int = 0) -> int:
+    """Pack a 64-bit class ID: pad bit count (5 bits), OUI (24), info and packet class codes."""
+    return (
+        ((pad_bits & 0x1F) << 59)
+        | ((oui & 0xFFFFFF) << 32)
+        | ((info_class & 0xFFFF) << 16)
+        | (packet_class & 0xFFFF)
     )
 
 

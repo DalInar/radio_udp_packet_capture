@@ -97,6 +97,8 @@ class AlignedMeta:
     start_frac_ps: int  # plus this many picoseconds
     #: Per channel, [start, stop) sample ranges with no data (zero-filled).
     gaps: list[list[tuple[int, int]]]
+    #: True for complex (I/Q) samples, False for real samples.
+    is_complex: bool = True
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -124,16 +126,27 @@ class AlignedPlan:
     ref_s: int
     start_ps: int
     n_samples: int
+    components: int = 2  # int16 values per sample: 2 complex, 1 real
 
     @property
     def shape(self) -> tuple[int, int, int]:
-        return (len(self.channels), self.n_samples, 2)
+        return (len(self.channels), self.n_samples, self.components)
 
 
 class QueryEngine:
     def __init__(self, stores: dict[int, HistoryStore], sample_rate_hz: float | None = None):
         self.stores = stores
         self.sample_rate_hz = sample_rate_hz
+        # The sample format is global: every channel is real or every channel is
+        # complex. Each store records its own format; they must agree.
+        comps = {s.components for s in stores.values()}
+        if len(comps) > 1:
+            raise ValueError(f"history stores disagree on sample format: {comps}")
+        self.components = comps.pop() if comps else 2
+
+    @property
+    def is_complex(self) -> bool:
+        return self.components == 2
 
     def plan_aligned(self, seconds: float, channels: list[int] | None = None) -> AlignedPlan:
         """Work out the window and which packets fall in it (cheap: index only)."""
@@ -184,10 +197,11 @@ class QueryEngine:
             ends = p.t_ps + np.rint(p.rows["n_samples"] * (PS / fs)).astype(np.int64)
             keep = (ends > start_ps) & (p.t_ps < end_ps)
             p.rows, p.t_ps = p.rows[keep], p.t_ps[keep]
-        return AlignedPlan(plans, fs, scheme, ref_s, start_ps, n)
+        return AlignedPlan(plans, fs, scheme, ref_s, start_ps, n, self.components)
 
     def fill_aligned(self, plan: AlignedPlan, out: np.ndarray) -> AlignedMeta:
-        """Copy samples for ``plan`` into ``out`` (shape ``plan.shape``, int16).
+        """Copy samples for ``plan`` into ``out`` (shape ``plan.shape``, int16;
+        the last axis is (I, Q) for complex data, length 1 for real).
 
         Copies are done oldest-first across *all* channels, so the copy front
         stays ahead of the writers overwriting the oldest history. Any packet
@@ -223,7 +237,7 @@ class QueryEngine:
             store = plan.channels[ci].store
             slot = seq % store.capacity
             if k > 1:
-                out[ci, off : off + k * n].reshape(k, n, 2)[...] = store.samples[
+                out[ci, off : off + k * n].reshape(k, n, plan.components)[...] = store.samples[
                     slot : slot + k, :n
                 ]
                 a, b = off, off + k * n
@@ -254,6 +268,7 @@ class QueryEngine:
             start_s=abs_start // PS,
             start_frac_ps=abs_start % PS,
             gaps=all_gaps,
+            is_complex=plan.components == 2,
         )
 
     def get_aligned(

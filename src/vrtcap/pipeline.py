@@ -19,6 +19,7 @@ import signal
 import time
 from dataclasses import dataclass
 
+from .cleanup import stale_segments
 from .config import Config
 from .history import H_NOT_SIGNAL, H_PARSE_ERRORS, H_SEQ_GAPS, HistoryStore
 from .shm_ring import RawRing
@@ -127,14 +128,25 @@ class Pipeline:
         cfg = self.config
         n = cfg.n_channels
         cap, max_s = cfg.history_capacity, cfg.max_samples_per_packet
-        total = n * HistoryStore.nbytes(cap, max_s) / 2**30
+        comps = cfg.payload_components
+        total = n * HistoryStore.nbytes(cap, max_s, comps) / 2**30
         log.info("allocating %d x %d-packet history (%.2f GiB total)", n, cap, total)
+        stale = stale_segments(cfg.shm_prefix)
+        if stale:
+            log.warning(
+                "%d stale shared memory segment(s) from crashed runs are holding %.2f GiB "
+                "in /dev/shm; run `vrtcap cleanup` to free them",
+                len(stale),
+                sum(s.size for s in stale) / 2**30,
+            )
         try:
             for i, port in enumerate(cfg.ports):
                 self.rings.append(
                     RawRing.create(self.ring_names[i], cfg.raw_ring_slots, cfg.max_packet_bytes)
                 )
-                self.stores.append(HistoryStore.create(self.store_names[i], cap, max_s, i, port))
+                self.stores.append(
+                    HistoryStore.create(self.store_names[i], cap, max_s, i, port, comps)
+                )
 
             level = logging.getLogger().getEffectiveLevel()
             readies = []

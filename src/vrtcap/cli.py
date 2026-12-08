@@ -89,6 +89,29 @@ def cmd_sim(args) -> int:
     return 0
 
 
+def cmd_cleanup(args) -> int:
+    from .cleanup import find_segments, remove_segments
+
+    prefix = args.prefix or _load(args).shm_prefix
+    segments = find_segments(prefix)
+    stale = [s for s in segments if not s.alive]
+    live = [s for s in segments if s.alive]
+    for seg in live:
+        print(f"  in use  {seg.name:40s} {seg.size / 2**20:10.1f} MiB  (pid {seg.pid} running)")
+    for seg in stale:
+        print(f"  stale   {seg.name:40s} {seg.size / 2**20:10.1f} MiB  (pid {seg.pid} gone)")
+    total = sum(s.size for s in stale) / 2**30
+    if not stale:
+        print(f"no stale '{prefix}_*' shared memory found")
+        return 0
+    if args.dry_run:
+        print(f"{len(stale)} stale segment(s), {total:.2f} GiB; rerun without --dry-run to remove")
+        return 0
+    removed = remove_segments(stale)
+    print(f"removed {len(removed)} stale segment(s), freeing {total:.2f} GiB")
+    return 0
+
+
 def cmd_status(args) -> int:
     from .query import VrtCapClient
 
@@ -133,6 +156,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--duration", type=float, help="seconds (default: until Ctrl-C)")
     p.set_defaults(func=cmd_sim)
+
+    p = sub.add_parser(
+        "cleanup", help="remove shared memory left behind by crashed vrtcap processes"
+    )
+    p.add_argument("-c", "--config", help="TOML config file (for shm_prefix)")
+    p.add_argument("--prefix", help="segment name prefix (default: config's shm_prefix)")
+    p.add_argument("-n", "--dry-run", action="store_true", help="list only, remove nothing")
+    p.set_defaults(func=cmd_cleanup)
 
     for name, func, hlp in (
         ("status", cmd_status, "show capture status"),

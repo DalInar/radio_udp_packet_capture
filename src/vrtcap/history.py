@@ -6,9 +6,10 @@ number of readers (the query server, or a client library attached directly).
 Layout::
 
     [header, 512 B]   u64 words: write count, magic, capacity, max samples,
-                      channel, port, counters (sequence gaps, parse errors, truncations)
+                      channel, port, components, counters (sequence gaps, parse errors, truncations)
     [index]           INDEX_DTYPE[capacity]  - parsed header fields per packet
-    [samples]         int16[capacity, max_samples, 2]  - I/Q, native byte order
+    [samples]         int16[capacity, max_samples, components]  - native byte order;
+                      components = 2 (I, Q) for complex data, 1 for real
 
 Packet number ``seq`` (0, 1, 2, ...) lives in entry ``seq % capacity``. The
 writer fills an entry and only then bumps the write count, so entries
@@ -26,6 +27,7 @@ import numpy as np
 MAGIC = 0x3154_5349_4854_5256  # "VRTHIST1"
 HEADER_BYTES = 512
 H_WRITE_COUNT, H_MAGIC, H_CAPACITY, H_MAX_SAMPLES, H_CHANNEL, H_PORT = 0, 1, 2, 3, 4, 5
+H_COMPONENTS = 6  # int16 values per sample: 2 = complex I/Q, 1 = real
 H_SEQ_GAPS, H_PARSE_ERRORS, H_TRUNCATED, H_NOT_SIGNAL = 8, 9, 10, 11
 
 #: Packet-count (mod 16) discontinuity immediately before this packet.
@@ -65,12 +67,13 @@ class HistoryStore:
         self.max_samples = int(self._hdr[H_MAX_SAMPLES])
         self.channel = int(self._hdr[H_CHANNEL])
         self.port = int(self._hdr[H_PORT])
+        self.components = int(self._hdr[H_COMPONENTS])
         idx_bytes = _round_up(self.capacity * INDEX_DTYPE.itemsize, 64)
         self.index = np.ndarray(
             (self.capacity,), dtype=INDEX_DTYPE, buffer=buf, offset=HEADER_BYTES
         )
         self.samples = np.ndarray(
-            (self.capacity, self.max_samples, 2),
+            (self.capacity, self.max_samples, self.components),
             dtype=np.int16,
             buffer=buf,
             offset=HEADER_BYTES + idx_bytes,
@@ -79,19 +82,27 @@ class HistoryStore:
 
     # ------------------------------------------------------------------ lifecycle
     @staticmethod
-    def nbytes(capacity: int, max_samples: int) -> int:
+    def nbytes(capacity: int, max_samples: int, components: int = 2) -> int:
         return (
             HEADER_BYTES
             + _round_up(capacity * INDEX_DTYPE.itemsize, 64)
-            + capacity * max_samples * 4
+            + capacity * max_samples * 2 * components
         )
 
     @classmethod
     def create(
-        cls, name: str, capacity: int, max_samples: int, channel: int, port: int
+        cls,
+        name: str,
+        capacity: int,
+        max_samples: int,
+        channel: int,
+        port: int,
+        components: int = 2,
     ) -> HistoryStore:
+        if components not in (1, 2):
+            raise ValueError("components must be 1 (real) or 2 (complex)")
         shm = shared_memory.SharedMemory(
-            name=name, create=True, size=cls.nbytes(capacity, max_samples)
+            name=name, create=True, size=cls.nbytes(capacity, max_samples, components)
         )
         hdr = np.ndarray((HEADER_BYTES // 8,), dtype=np.uint64, buffer=shm.buf)
         hdr[:] = 0
@@ -100,6 +111,7 @@ class HistoryStore:
         hdr[H_MAX_SAMPLES] = max_samples
         hdr[H_CHANNEL] = channel
         hdr[H_PORT] = port
+        hdr[H_COMPONENTS] = components
         del hdr
         return cls(shm, owner=True)
 
@@ -147,9 +159,10 @@ class HistoryStore:
         flags: int = 0,
         swap_iq: bool = False,
     ) -> int:
-        """Store one packet. ``buf[payload_offset:]`` holds interleaved int16
-        samples in ``src_dtype`` byte order ('>i2' or '<i2'), I then Q (or Q then
-        I if ``swap_iq``). Stored as native-endian I, Q. Returns its seq."""
+        """Store one packet. ``buf[payload_offset:]`` holds ``n_samples`` samples
+        of ``self.components`` int16 values each, in ``src_dtype`` byte order
+        ('>i2' or '<i2'). Complex samples are I then Q (Q then I if ``swap_iq``).
+        Stored native-endian (complex as I, Q). Returns its seq."""
         if n_samples > self.max_samples:
             n_samples = self.max_samples
             flags |= FLAG_TRUNCATED
@@ -157,9 +170,10 @@ class HistoryStore:
         wc = self._wc
         slot = wc % self.capacity
         if n_samples:
-            src = np.frombuffer(buf, dtype=src_dtype, count=2 * n_samples, offset=payload_offset)
-            src = src.reshape(n_samples, 2)
-            self.samples[slot, :n_samples] = src[:, ::-1] if swap_iq else src
+            c = self.components
+            src = np.frombuffer(buf, dtype=src_dtype, count=c * n_samples, offset=payload_offset)
+            src = src.reshape(n_samples, c)
+            self.samples[slot, :n_samples] = src[:, ::-1] if swap_iq and c == 2 else src
         self.index[slot] = (
             wc,
             rx_ns,

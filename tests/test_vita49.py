@@ -9,6 +9,7 @@ from vrtcap.vita49 import (
     NotSignalPacket,
     Vita49Error,
     build_signal_packet,
+    class_id_word,
     parse_signal_header,
 )
 
@@ -139,3 +140,12 @@ def test_context_packet_is_not_signal_in_either_order():
         )
         with pytest.raises(NotSignalPacket):
             parse_signal_header(pkt, fmt=fmt)
+
+
+def test_pad_bits_from_class_id():
+    cid = class_id_word(oui=0x123456, info_class=7, packet_class=9, pad_bits=16)
+    assert cid == (16 << 59) | (0x123456 << 32) | (7 << 16) | 9
+    for fmt in (HeaderFormat("big"), HeaderFormat("little", False)):
+        h = parse_signal_header(build_signal_packet(b"\x00" * 8, class_id=cid, fmt=fmt), fmt=fmt)
+        assert h.pad_bits == 16 and h.class_id == cid
+    assert parse_signal_header(build_signal_packet(b"\x00" * 8)).pad_bits == 0

@@ -19,7 +19,10 @@ expected_packets_per_second = 10000
 # aren't. See "Byte order" in the README for how to tell which you have.
 header_byte_order = "big"        # "big" (standard) or "little"
 word64_order = "msw_first"       # TSF/class ID: "msw_first" (standard) or "lsw_first"
-payload_format = "int16_iq_be"   # int16_iq_be | int16_iq_le | int16_qi_le | int16_qi_be
+# Sample format, global to all channels:
+#   complex: int16_iq_be (standard) | int16_iq_le | int16_qi_le | int16_qi_be
+#   real:    int16_real_be | int16_real_le
+payload_format = "int16_iq_be"
 # sample_rate_hz = 22000000      # default: estimated from packet timestamps
 
 query_socket = "/tmp/vrtcap.sock"
@@ -28,7 +31,8 @@ stats_interval_s = 5.0
 
 [synthetic]
 sample_rate_hz = 22000000
-samples_per_packet = 2200    # 10k packets/s per channel
+samples_per_packet = 2200    # 10k packets/s per channel (complex; ~4400 for real
+                             # data in the same packet size, with sample_rate_hz doubled)
 tone_bin = 7
 amplitude = 8000
 # Shift each channel's packet boundaries to exercise alignment:

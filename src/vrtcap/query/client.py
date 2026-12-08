@@ -3,12 +3,14 @@
     from vrtcap.query import VrtCapClient
 
     with VrtCapClient() as client, client.get_last(2.0) as cap:
-        x = cap.iq(0)            # complex64 samples of the first returned channel
+        x = cap.values(0)        # first returned channel: complex64, or float32 if real
         print(cap.meta.gaps)     # zero-filled ranges, per channel
 
-``cap.samples`` is an int16 array of shape (channels, samples, 2) that maps
-the server's result directly (no copy). It is valid until ``cap.close()``;
-use ``cap.samples.copy()`` or ``cap.iq()`` to keep data beyond that.
+``cap.samples`` is an int16 array that maps the server's result directly (no
+copy): shape (channels, samples, 2) of I/Q pairs for complex data, or
+(channels, samples) for real data (``cap.is_complex`` says which). It is valid
+until ``cap.close()``; use ``cap.samples.copy()`` or ``cap.values()`` to keep
+data beyond that.
 """
 
 from __future__ import annotations
@@ -32,19 +34,38 @@ class AlignedCapture:
     def __init__(self, shm: shared_memory.SharedMemory, shape: tuple[int, ...], meta: AlignedMeta):
         self._shm = shm
         self.meta = meta
-        self.samples = np.ndarray(shape, dtype=np.int16, buffer=shm.buf)
+        samples = np.ndarray(shape, dtype=np.int16, buffer=shm.buf)
+        # Real data travels as (channels, samples, 1); drop that axis (no copy).
+        self.samples = samples if meta.is_complex else samples.reshape(shape[:-1])
 
     @property
     def channels(self) -> list[int]:
         return self.meta.channels
 
+    @property
+    def is_complex(self) -> bool:
+        return self.meta.is_complex
+
     def iq(self, i: int | None = None) -> np.ndarray:
-        """complex64 copy of position ``i`` in ``channels`` (all channels if None)."""
+        """complex64 copy of position ``i`` in ``channels`` (all channels if None).
+
+        Only for complex captures; use :meth:`values` for code that handles both.
+        """
+        if not self.is_complex:
+            raise TypeError("this capture holds real samples; use values() instead of iq()")
         s = self.samples if i is None else self.samples[i]
         out = np.empty(s.shape[:-1], dtype=np.complex64)
         out.real = s[..., 0]
         out.imag = s[..., 1]
         return out
+
+    def values(self, i: int | None = None) -> np.ndarray:
+        """Copy of position ``i`` in ``channels`` (all channels if None):
+        complex64 for complex captures, float32 for real ones."""
+        if self.is_complex:
+            return self.iq(i)
+        s = self.samples if i is None else self.samples[i]
+        return s.astype(np.float32)
 
     def start_time(self) -> float:
         """Approximate start time in seconds (float; exact value is in meta)."""
