@@ -62,7 +62,13 @@ def _parser_main(config: Config, items: list[tuple[str, str]], stop, ready, log_
 
     _child_init(log_level)
     chans = [
-        ChannelParser(RawRing.attach(rn), HistoryStore.attach(sn), config.payload_dtype)
+        ChannelParser(
+            RawRing.attach(rn),
+            HistoryStore.attach(sn),
+            config.payload_dtype,
+            swap_iq=config.payload_swap_iq,
+            header_format=config.header_format,
+        )
         for rn, sn in items
     ]
     try:

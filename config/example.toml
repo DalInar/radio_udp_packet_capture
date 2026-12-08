@@ -15,7 +15,11 @@ raw_ring_slots = 8192        # per port; ~0.8 s of slack at 10k packets/s
 
 history_seconds = 4.0        # ~360 MB per channel per second at 9 KB packets
 expected_packets_per_second = 10000
-payload_format = "int16_iq_be"   # or "int16_iq_le"
+# Wire format. The VITA 49 standard is big-endian everywhere; some radios
+# aren't. See "Byte order" in the README for how to tell which you have.
+header_byte_order = "big"        # "big" (standard) or "little"
+word64_order = "msw_first"       # TSF/class ID: "msw_first" (standard) or "lsw_first"
+payload_format = "int16_iq_be"   # int16_iq_be | int16_iq_le | int16_qi_le | int16_qi_be
 # sample_rate_hz = 22000000      # default: estimated from packet timestamps
 
 query_socket = "/tmp/vrtcap.sock"

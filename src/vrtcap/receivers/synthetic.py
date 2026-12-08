@@ -20,8 +20,7 @@ class SyntheticReceiver(Receiver):
     def setup(self) -> None:
         cfg = self.config.synthetic
         self._sources = [
-            SyntheticSource(cfg, a.index, payload_dtype=self.config.payload_dtype)
-            for a in self.assignments
+            SyntheticSource.from_config(self.config, a.index) for a in self.assignments
         ]
         self._next = current_packet_number(cfg)
 

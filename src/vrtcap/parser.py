@@ -11,11 +11,17 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .history import FLAG_SEQ_GAP, H_NOT_SIGNAL, H_PARSE_ERRORS, H_SEQ_GAPS, HistoryStore
 from .shm_ring import RawRing
-from .vita49 import Vita49Error, parse_signal_header
+from .vita49 import (
+    VITA_STANDARD,
+    HeaderFormat,
+    NotSignalPacket,
+    Vita49Error,
+    parse_signal_header,
+)
 
 log = logging.getLogger(__name__)
 
@@ -28,22 +34,27 @@ class ChannelParser:
     ring: RawRing
     store: HistoryStore
     payload_dtype: str
+    swap_iq: bool = False
+    header_format: HeaderFormat = VITA_STANDARD
     last_count: int = -1
+    _hinted: bool = field(default=False, repr=False)
 
     def process(self, max_n: int = BATCH) -> int:
-        ring, store = self.ring, self.store
+        ring, store, fmt = self.ring, self.store, self.header_format
         n = ring.pending(max_n)
         for k in range(n):
             length, _port, rx_ns, view = ring.entry(k)
             try:
-                h = parse_signal_header(view, length)
-            except Vita49Error as e:
+                h = parse_signal_header(view, length, fmt)
+            except NotSignalPacket:
                 # Context / extension packets land here until they are supported.
-                if length >= 4 and (view[0] >> 4) > 1:
-                    store.bump(H_NOT_SIGNAL)
-                else:
-                    store.bump(H_PARSE_ERRORS)
-                    log.debug("channel %d: %s", store.channel, e)
+                store.bump(H_NOT_SIGNAL)
+                continue
+            except Vita49Error as e:
+                store.bump(H_PARSE_ERRORS)
+                log.debug("channel %d: %s", store.channel, e)
+                if not self._hinted:
+                    self._hint_byte_order(view, length)
                 continue
             flags = 0
             if self.last_count >= 0 and h.packet_count != (self.last_count + 1) & 0xF:
@@ -63,10 +74,33 @@ class ChannelParser:
                 stream_id=h.stream_id,
                 pkt_count=h.packet_count,
                 flags=flags,
+                swap_iq=self.swap_iq,
             )
         if n:
             ring.release(n)
         return n
+
+    def _hint_byte_order(self, view, length: int) -> None:
+        """Once per channel: if a packet that failed to parse parses with the
+        other header byte order, say which setting is probably wrong."""
+        self._hinted = True
+        cur = self.header_format
+        other = HeaderFormat("little" if cur.byte_order == "big" else "big", cur.msw_first)
+        try:
+            parse_signal_header(view, length, other)
+        except NotSignalPacket:
+            pass
+        except Vita49Error:
+            return
+        log.warning(
+            "channel %d (port %d): packets fail to parse as %s-endian but parse as "
+            "%s-endian; set header_byte_order = %r",
+            self.store.channel,
+            self.store.port,
+            cur.byte_order,
+            other.byte_order,
+            other.byte_order,
+        )
 
 
 def run_parser(channels: list[ChannelParser], stop_event) -> None:

@@ -15,17 +15,30 @@ import time
 import numpy as np
 
 from .config import Config, SyntheticConfig
-from .vita49 import PKT_TYPE_SIGNAL_SID, TSF_REAL_TIME, TSI_UTC
+from .vita49 import (
+    PKT_TYPE_SIGNAL_SID,
+    TSF_REAL_TIME,
+    TSI_UTC,
+    VITA_STANDARD,
+    HeaderFormat,
+)
 
 log = logging.getLogger(__name__)
 
 PS_PER_SECOND = 10**12
-_HDR = struct.Struct(">IIIQ")  # header word, stream ID, TSI, TSF
-HEADER_BYTES = _HDR.size
+HEADER_BYTES = 20  # header word, stream ID, TSI, TSF (2 words)
 
 
 class SyntheticSource:
-    def __init__(self, cfg: SyntheticConfig, channel: int, *, payload_dtype: str = ">i2"):
+    def __init__(
+        self,
+        cfg: SyntheticConfig,
+        channel: int,
+        *,
+        payload_dtype: str = ">i2",
+        swap_iq: bool = False,
+        header_format: HeaderFormat = VITA_STANDARD,
+    ):
         if cfg.epoch_s is None:
             raise ValueError("SyntheticConfig.epoch_s must be set")
         self.cfg = cfg
@@ -36,15 +49,30 @@ class SyntheticSource:
         spp = cfg.samples_per_packet
         self.packet_bytes = HEADER_BYTES + 4 * spp
         self._size_words = self.packet_bytes // 4
+        e = ">" if header_format.byte_order == "big" else "<"
+        self._hdr = struct.Struct(e + "5I")  # header, stream ID, TSI, TSF as 2 words
+        self._msw_first = header_format.msw_first
 
         # The tone is periodic in exactly one packet, so with a fixed per-channel
         # offset every packet of a channel has the same payload: build it once.
         k = np.arange(spp) + self.offset_samples
         phase = 2 * np.pi * cfg.tone_bin * k / spp
         iq = np.empty((spp, 2), dtype=payload_dtype)
-        iq[:, 0] = np.round(cfg.amplitude * np.cos(phase))
-        iq[:, 1] = np.round(cfg.amplitude * np.sin(phase))
+        i_col, q_col = (1, 0) if swap_iq else (0, 1)
+        iq[:, i_col] = np.round(cfg.amplitude * np.cos(phase))
+        iq[:, q_col] = np.round(cfg.amplitude * np.sin(phase))
         self.payload = iq.tobytes()
+
+    @classmethod
+    def from_config(cls, config: Config, channel: int) -> SyntheticSource:
+        """A source emitting the wire format ``config`` expects to receive."""
+        return cls(
+            config.synthetic,
+            channel,
+            payload_dtype=config.payload_dtype,
+            swap_iq=config.payload_swap_iq,
+            header_format=config.header_format,
+        )
 
     @staticmethod
     def expected_samples(cfg: SyntheticConfig, start_sample: int, n: int) -> np.ndarray:
@@ -73,7 +101,10 @@ class SyntheticSource:
             | ((pkt_no & 0xF) << 16)
             | self._size_words
         )
-        _HDR.pack_into(buf, 0, w0, self.stream_id, tsi, tsf)
+        hi, lo = tsf >> 32, tsf & 0xFFFFFFFF
+        if not self._msw_first:
+            hi, lo = lo, hi
+        self._hdr.pack_into(buf, 0, w0, self.stream_id, tsi, hi, lo)
         buf[HEADER_BYTES : self.packet_bytes] = self.payload
         return self.packet_bytes
 
@@ -98,10 +129,7 @@ def run_udp_sender(
     cfg = config.synthetic
     if cfg.epoch_s is None:
         cfg.epoch_s = int(time.time())
-    sources = [
-        SyntheticSource(cfg, ch, payload_dtype=config.payload_dtype)
-        for ch in range(config.n_channels)
-    ]
+    sources = [SyntheticSource.from_config(config, ch) for ch in range(config.n_channels)]
     dests = [(host, p) for p in config.ports]
     buf = bytearray(max(s.packet_bytes for s in sources))
     mv = memoryview(buf)

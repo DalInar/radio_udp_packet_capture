@@ -4,11 +4,12 @@ import numpy as np
 import pytest
 
 from vrtcap.config import SyntheticConfig
-from vrtcap.history import HistoryStore
+from vrtcap.history import H_PARSE_ERRORS, HistoryStore
 from vrtcap.parser import ChannelParser
 from vrtcap.query.engine import PS, QueryEngine
 from vrtcap.shm_ring import RawRing
 from vrtcap.sim import SyntheticSource
+from vrtcap.vita49 import HeaderFormat
 
 OFFSETS = [0, 100, 2199, 37]
 SPP = 200
@@ -119,3 +120,61 @@ def test_packets_overwritten_during_copy_are_reported(setup):
     expected_b = round((int(plan.channels[1].t_ps[first_ok]) - plan.start_ps) * FS / PS)
     assert b == expected_b
     np.testing.assert_array_equal(out[1, b:], out[0, b:])
+
+
+@pytest.mark.parametrize(
+    "header_format, payload_dtype, swap_iq",
+    [
+        (HeaderFormat("little", True), "<i2", False),
+        (HeaderFormat("little", True), "<i2", True),  # whole 32-bit sample words swapped
+        (HeaderFormat("little", False), "<i2", False),
+    ],
+)
+def test_little_endian_radio_formats(shm_name, header_format, payload_dtype, swap_iq):
+    cfg = SyntheticConfig(
+        sample_rate_hz=FS,
+        samples_per_packet=SPP,
+        tone_bin=3,
+        channel_offsets_samples=[0, 150],
+        epoch_s=EPOCH,
+    )
+    fmt_kw = dict(payload_dtype=payload_dtype, swap_iq=swap_iq, header_format=header_format)
+    stores = {}
+    try:
+        for ch in range(2):
+            ring = RawRing.create(f"{shm_name}_r{ch}", 512, 2048)
+            store = stores[ch] = HistoryStore.create(f"{shm_name}_h{ch}", 512, 512, ch, 1)
+            parser = ChannelParser(ring, store, **fmt_kw)
+            src = SyntheticSource(cfg, ch, **fmt_kw)
+            for k in range(300):
+                n = src.write_into(ring.payload_views[ring.try_acquire()], k)
+                ring.commit(n, ch, 0)
+            parser.process(1000)
+            ring.close()
+            assert store.counter(H_PARSE_ERRORS) == 0
+        out, meta = QueryEngine(stores, sample_rate_hz=FS).get_aligned(0.01)
+        assert meta.gaps == [[], []]
+        want = expected(cfg, meta)
+        np.testing.assert_array_equal(out[0], want)
+        np.testing.assert_array_equal(out[1], want)
+    finally:
+        for s in stores.values():
+            s.close()
+
+
+def test_byte_order_mismatch_is_counted_and_hinted(shm_name, caplog):
+    cfg = SyntheticConfig(sample_rate_hz=FS, samples_per_packet=SPP, epoch_s=EPOCH)
+    ring = RawRing.create(f"{shm_name}_r", 16, 2048)
+    store = HistoryStore.create(f"{shm_name}_h", 16, 512, 0, 50001)
+    try:
+        src = SyntheticSource(cfg, 0, payload_dtype="<i2", header_format=HeaderFormat("little"))
+        for k in range(5):
+            ring.commit(src.write_into(ring.payload_views[ring.try_acquire()], k), 0, 0)
+        with caplog.at_level("WARNING"):
+            ChannelParser(ring, store, ">i2").process()  # configured as standard big-endian
+        assert store.counter(H_PARSE_ERRORS) == 5 and store.write_count == 0
+        assert "header_byte_order = 'little'" in caplog.text
+        assert caplog.text.count("header_byte_order") == 1  # hinted once, not per packet
+    finally:
+        ring.close()
+        store.close()

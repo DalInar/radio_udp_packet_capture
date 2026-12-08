@@ -78,8 +78,18 @@ def test_synthetic_pipeline(tmp_path, shm_name):
         assert all(s.parse_errors == 0 and s.ring_drops == 0 for s in stats)
 
 
-def test_socket_pipeline_with_udp_sender(tmp_path, shm_name):
+@pytest.mark.parametrize(
+    "wire",
+    [
+        {},  # VITA 49 standard (big-endian)
+        {"header_byte_order": "little", "payload_format": "int16_qi_le"},
+    ],
+    ids=["big_endian", "little_endian"],
+)
+def test_socket_pipeline_with_udp_sender(tmp_path, shm_name, wire):
     cfg = make_config(tmp_path, shm_name, "socket")
+    for key, value in wire.items():
+        setattr(cfg, key, value)
     cfg.synthetic.epoch_s = int(time.time())
     stop = threading.Event()
     with Pipeline(cfg) as pipe, VrtCapClient(cfg.query_socket) as client:
@@ -97,4 +107,6 @@ def test_socket_pipeline_with_udp_sender(tmp_path, shm_name):
         finally:
             stop.set()
             sender.join()
-        assert sum(s.received for s in pipe.stats()) > 0
+        stats = pipe.stats()
+        assert sum(s.received for s in stats) > 0
+        assert all(s.parse_errors == 0 for s in stats)

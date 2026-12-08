@@ -68,11 +68,11 @@ From Python:
 from vrtcap.query import VrtCapClient
 
 with VrtCapClient("/tmp/vrtcap.sock") as client:
-    with client.get_last(2.0) as cap:          # or channels=[0, 3]
-        cap.samples        # int16 (channels, samples, 2), zero-copy view
-        x = cap.iq(0)      # complex64 copy of the first returned channel
+    with client.get_last(2.0) as cap:  # or channels=[0, 3]
+        cap.samples  # int16 (channels, samples, 2), zero-copy view
+        x = cap.iq(0)  # complex64 copy of the first returned channel
         cap.meta.sample_rate_hz, cap.meta.start_s, cap.meta.start_frac_ps
-        cap.meta.gaps      # per channel: [(start, stop), ...] zero-filled ranges
+        cap.meta.gaps  # per channel: [(start, stop), ...] zero-filled ranges
 ```
 
 `cap.samples` maps the server's result buffer directly and is only valid
@@ -88,8 +88,35 @@ See `config/example.toml`. The key settings:
 | `receiver` | `socket` | or `synthetic` |
 | `ports_per_receiver` / `ports_per_parser` | 1 / 4 | → 8 receiver + 2 parser processes |
 | `history_seconds` | 4.0 | ~360 MB per channel per second at 9 KB packets |
-| `payload_format` | `int16_iq_be` | `int16_iq_le` if the radio sends little-endian |
+| `header_byte_order` | `big` | `little` for radios that send header words little-endian |
+| `word64_order` | `msw_first` | order of the two 32-bit words in TSF / class ID |
+| `payload_format` | `int16_iq_be` | also `int16_iq_le`, `int16_qi_le`, `int16_qi_be` |
 | `sample_rate_hz` | estimated | set it explicitly once known (required for sample-count TSF) |
+
+### Byte order
+
+The VITA 49 standard sends everything big-endian. A radio that claims to be
+"little-endian" can mean either of two things, and the difference matters:
+
+* **Each 32-bit word byte-swapped** (typical of a little-endian CPU or FPGA
+  writing whole words). Use `header_byte_order = "little"` and keep
+  `word64_order = "msw_first"`. A 32-bit sample word holding I in its high
+  half then arrives as Q first: `payload_format = "int16_qi_le"`.
+* **True little-endian fields.** 64-bit timestamps arrive with the low word
+  first (`word64_order = "lsw_first"`), and 16-bit samples arrive I first
+  (`payload_format = "int16_iq_le"`).
+
+How to tell which you have, with the radio streaming:
+
+* **Header byte order.** If it's wrong, every packet is counted as a parse
+  error, and the parser logs a warning naming the setting that would work.
+* **Word order.** With real-time timestamps (TSF in picoseconds), `vrtcap
+  status` should show `latest_tsf` below 10^12 and increasing by about
+  `samples_per_packet / fs` × 10^12 per packet. Values near 2^32 × 10^12
+  mean the word order is backwards.
+* **I/Q order.** Feed in a tone above the centre frequency and check that it
+  shows up at +f, not −f, in an FFT of `cap.iq(0)`. Swapping I and Q mirrors
+  the spectrum.
 
 History lives in `/dev/shm`, so make sure it is large enough. Docker's default
 is only 64 MB (`--shm-size`).
@@ -131,7 +158,8 @@ the target machine.
   (`non_signal_packets`) and skipped; `vita49.py` is the place to add them.
   They could also provide the sample rate instead of estimating it.
 * Payload is assumed to be 16-bit I/Q. Confirm the Quartz data packet format
-  (word order, byte order, packing) and adjust `payload_format`.
+  (word order, byte order, packing) and set `header_byte_order`,
+  `word64_order` and `payload_format` (see "Byte order" above).
 * If the socket receiver starts dropping packets, the next steps are
   `recvmmsg` through a small C extension, then io_uring or AF_XDP, each as a
   new receiver backend.

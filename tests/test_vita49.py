@@ -1,8 +1,12 @@
+import struct
+
 import pytest
 
 from vrtcap.vita49 import (
     TSF_REAL_TIME,
     TSI_UTC,
+    HeaderFormat,
+    NotSignalPacket,
     Vita49Error,
     build_signal_packet,
     parse_signal_header,
@@ -61,3 +65,77 @@ def test_rejects_truncated():
     pkt = build_signal_packet(b"\x00" * 64, stream_id=1)
     with pytest.raises(Vita49Error):
         parse_signal_header(pkt, len(pkt) - 4)
+
+
+FORMATS = [
+    HeaderFormat("big", True),  # VITA 49 standard
+    HeaderFormat("little", True),  # each 32-bit word byte-swapped
+    HeaderFormat("little", False),  # true little-endian 64-bit fields
+    HeaderFormat("big", False),
+]
+
+
+@pytest.mark.parametrize("fmt", FORMATS, ids=str)
+def test_roundtrip_each_header_format(fmt):
+    payload = bytes(range(32))
+    pkt = build_signal_packet(
+        payload,
+        stream_id=0x01020304,
+        packet_count=5,
+        tsi_type=TSI_UTC,
+        tsi=1_700_000_000,
+        tsf_type=TSF_REAL_TIME,
+        tsf=0x0000_00E8_D4A5_0FFF,
+        class_id=0x00AB_CDEF_1234_5678,
+        trailer=0x8000_0001,
+        fmt=fmt,
+    )
+    h = parse_signal_header(pkt, fmt=fmt)
+    assert (h.stream_id, h.tsi, h.tsf) == (0x01020304, 1_700_000_000, 0x0000_00E8_D4A5_0FFF)
+    assert (h.class_id, h.trailer, h.packet_count) == (0x00AB_CDEF_1234_5678, 0x8000_0001, 5)
+    assert pkt[h.payload_offset : h.payload_offset + h.payload_length] == payload
+
+
+def test_little_endian_wire_layout():
+    """Pin down exactly what each format puts on the wire."""
+    kw = dict(stream_id=0x11223344, tsf_type=TSF_REAL_TIME, tsf=0x0102030405060708)
+    be = build_signal_packet(b"", **kw)
+    le = build_signal_packet(b"", fmt=HeaderFormat("little", True), **kw)
+    le64 = build_signal_packet(b"", fmt=HeaderFormat("little", False), **kw)
+    assert be[4:8] == bytes.fromhex("11223344")
+    assert le[4:8] == bytes.fromhex("44332211")
+    assert be[8:16] == bytes.fromhex("0102030405060708")
+    assert le[8:16] == bytes.fromhex("0403020108070605")  # MS word first, each word swapped
+    assert le64[8:16] == bytes.fromhex("0807060504030201")  # plain little-endian u64
+    # Every 32-bit word of the "little" packet is the big-endian word reversed.
+    assert all(le[i : i + 4] == be[i : i + 4][::-1] for i in range(0, len(be), 4))
+
+
+@pytest.mark.parametrize("count", range(16))
+def test_wrong_byte_order_is_rejected(count):
+    """A timestamped jumbo packet read with the wrong byte order is always rejected:
+    the TSI/TSF bits land in the size field and claim >= 16 KB."""
+    for wire, assumed in (("little", "big"), ("big", "little")):
+        pkt = build_signal_packet(
+            b"\x00" * 8800,
+            stream_id=1,
+            packet_count=count,
+            tsi_type=TSI_UTC,
+            tsi=1,
+            tsf_type=TSF_REAL_TIME,
+            tsf=1,
+            fmt=HeaderFormat(wire),
+        )
+        with pytest.raises(Vita49Error):
+            parse_signal_header(pkt, fmt=HeaderFormat(assumed))
+
+
+def test_context_packet_is_not_signal_in_either_order():
+    for fmt in (HeaderFormat("big"), HeaderFormat("little")):
+        pkt = bytearray(build_signal_packet(b"\x00" * 8, stream_id=1, fmt=fmt))
+        hdr = struct.unpack_from(">I" if fmt.byte_order == "big" else "<I", pkt)[0]
+        struct.pack_into(
+            ">I" if fmt.byte_order == "big" else "<I", pkt, 0, (hdr & 0x0FFFFFFF) | (4 << 28)
+        )
+        with pytest.raises(NotSignalPacket):
+            parse_signal_header(pkt, fmt=fmt)

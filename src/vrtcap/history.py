@@ -145,9 +145,11 @@ class HistoryStore:
         stream_id: int,
         pkt_count: int,
         flags: int = 0,
+        swap_iq: bool = False,
     ) -> int:
-        """Store one packet. ``buf[payload_offset:]`` holds interleaved I/Q int16
-        samples in ``src_dtype`` byte order ('>i2' or '<i2'). Returns its seq."""
+        """Store one packet. ``buf[payload_offset:]`` holds interleaved int16
+        samples in ``src_dtype`` byte order ('>i2' or '<i2'), I then Q (or Q then
+        I if ``swap_iq``). Stored as native-endian I, Q. Returns its seq."""
         if n_samples > self.max_samples:
             n_samples = self.max_samples
             flags |= FLAG_TRUNCATED
@@ -156,7 +158,8 @@ class HistoryStore:
         slot = wc % self.capacity
         if n_samples:
             src = np.frombuffer(buf, dtype=src_dtype, count=2 * n_samples, offset=payload_offset)
-            self.samples[slot, :n_samples] = src.reshape(n_samples, 2)
+            src = src.reshape(n_samples, 2)
+            self.samples[slot, :n_samples] = src[:, ::-1] if swap_iq else src
         self.index[slot] = (
             wc,
             rx_ns,

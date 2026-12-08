@@ -17,7 +17,11 @@ Header word layout (VITA 49.2, signal data)::
     19..16  packet count (mod 16)
     15..0   packet size in 32-bit words, including header and trailer
 
-All fields on the wire are big-endian (network byte order).
+The standard puts every field on the wire big-endian (network byte order),
+with 64-bit fields (class ID, TSF) sent as two 32-bit words, most significant
+word first. Some radios deviate from this, so the byte order of each 32-bit
+word and the order of the two words in 64-bit fields are configurable via
+:class:`HeaderFormat`.
 """
 
 from __future__ import annotations
@@ -31,12 +35,69 @@ PKT_TYPE_SIGNAL_SID = 1
 TSI_NONE, TSI_UTC, TSI_GPS, TSI_OTHER = 0, 1, 2, 3
 TSF_NONE, TSF_SAMPLE_COUNT, TSF_REAL_TIME, TSF_FREE_RUNNING = 0, 1, 2, 3
 
-_U32 = struct.Struct(">I")
-_U64 = struct.Struct(">Q")
+
+@dataclass(frozen=True, slots=True)
+class HeaderFormat:
+    """How header/trailer words are laid out on the wire.
+
+    ``byte_order``: "big" (VITA 49 standard) or "little" - byte order within
+    each 32-bit word.
+    ``msw_first``: for 64-bit fields (class ID, TSF), whether the most
+    significant 32-bit word comes first (VITA 49 standard). A radio that just
+    byte-swaps every 32-bit word keeps this True; one that writes true
+    little-endian 64-bit values has it False.
+    """
+
+    byte_order: str = "big"
+    msw_first: bool = True
+
+    def __post_init__(self) -> None:
+        if self.byte_order not in ("big", "little"):
+            raise ValueError(f"byte_order must be 'big' or 'little', not {self.byte_order!r}")
+
+
+#: The format the VITA 49 standard specifies.
+VITA_STANDARD = HeaderFormat()
+
+
+class _Codec:
+    """Precompiled readers/writers for one HeaderFormat."""
+
+    def __init__(self, fmt: HeaderFormat):
+        e = ">" if fmt.byte_order == "big" else "<"
+        self.u32 = struct.Struct(e + "I")
+        self.u32x2 = struct.Struct(e + "II")
+        self.msw_first = fmt.msw_first
+
+    def read_u64(self, buf, off: int) -> int:
+        a, b = self.u32x2.unpack_from(buf, off)
+        return (a << 32) | b if self.msw_first else (b << 32) | a
+
+    def pack_u64(self, value: int) -> bytes:
+        hi, lo = value >> 32, value & 0xFFFFFFFF
+        return self.u32x2.pack(hi, lo) if self.msw_first else self.u32x2.pack(lo, hi)
+
+
+_CODECS: dict[HeaderFormat, _Codec] = {}
+
+
+def _codec(fmt: HeaderFormat) -> _Codec:
+    c = _CODECS.get(fmt)
+    if c is None:
+        c = _CODECS[fmt] = _Codec(fmt)
+    return c
 
 
 class Vita49Error(ValueError):
     """Raised for packets that are malformed or not signal data packets."""
+
+
+class NotSignalPacket(Vita49Error):
+    """A well-formed VITA 49 packet of another type (context, extension, ...)."""
+
+    def __init__(self, packet_type: int):
+        super().__init__(f"not a signal data packet (type {packet_type})")
+        self.packet_type = packet_type
 
 
 @dataclass(slots=True)
@@ -59,7 +120,9 @@ class SignalHeader:
     trailer: int | None
 
 
-def parse_signal_header(buf, length: int | None = None) -> SignalHeader:
+def parse_signal_header(
+    buf, length: int | None = None, fmt: HeaderFormat = VITA_STANDARD
+) -> SignalHeader:
     """Parse the header (and trailer) of a signal data packet in ``buf``.
 
     ``length`` is the number of valid bytes received; it defaults to ``len(buf)``.
@@ -69,33 +132,35 @@ def parse_signal_header(buf, length: int | None = None) -> SignalHeader:
         length = len(buf)
     if length < 4:
         raise Vita49Error(f"packet too short ({length} bytes)")
-    (w0,) = _U32.unpack_from(buf, 0)
+    c = _codec(fmt)
+    u32 = c.u32
+    (w0,) = u32.unpack_from(buf, 0)
     ptype = w0 >> 28
-    if ptype > PKT_TYPE_SIGNAL_SID:
-        raise Vita49Error(f"not a signal data packet (type {ptype})")
     size_bytes = (w0 & 0xFFFF) * 4
     if size_bytes == 0 or size_bytes > length:
         raise Vita49Error(f"header packet size {size_bytes} B but {length} B received")
+    if ptype > PKT_TYPE_SIGNAL_SID:
+        raise NotSignalPacket(ptype)
 
     off = 4
     stream_id = 0
     if ptype == PKT_TYPE_SIGNAL_SID:
-        (stream_id,) = _U32.unpack_from(buf, off)
+        (stream_id,) = u32.unpack_from(buf, off)
         off += 4
     has_class = bool(w0 & (1 << 27))
     class_id = None
     if has_class:
-        (class_id,) = _U64.unpack_from(buf, off)
+        class_id = c.read_u64(buf, off)
         off += 8
     tsi_type = (w0 >> 22) & 0x3
     tsf_type = (w0 >> 20) & 0x3
     tsi = 0
     if tsi_type:
-        (tsi,) = _U32.unpack_from(buf, off)
+        (tsi,) = u32.unpack_from(buf, off)
         off += 4
     tsf = 0
     if tsf_type:
-        (tsf,) = _U64.unpack_from(buf, off)
+        tsf = c.read_u64(buf, off)
         off += 8
 
     end = size_bytes
@@ -105,7 +170,7 @@ def parse_signal_header(buf, length: int | None = None) -> SignalHeader:
         end -= 4
         if end < off:
             raise Vita49Error("packet too short for trailer")
-        (trailer,) = _U32.unpack_from(buf, end)
+        (trailer,) = u32.unpack_from(buf, end)
     if end < off:
         raise Vita49Error("packet size smaller than its header")
 
@@ -142,22 +207,24 @@ def build_signal_packet(
     trailer: int | None = None,
     not_v49_0: bool = False,
     spectrum: bool = False,
+    fmt: HeaderFormat = VITA_STANDARD,
 ) -> bytes:
     """Build a signal data packet. ``payload`` must be a multiple of 4 bytes."""
     if len(payload) % 4:
         raise ValueError("payload length must be a multiple of 4 bytes")
+    c = _codec(fmt)
     parts: list[bytes] = []
     if stream_id is not None:
-        parts.append(_U32.pack(stream_id))
+        parts.append(c.u32.pack(stream_id))
     if class_id is not None:
-        parts.append(_U64.pack(class_id))
+        parts.append(c.pack_u64(class_id))
     if tsi_type:
-        parts.append(_U32.pack(tsi))
+        parts.append(c.u32.pack(tsi))
     if tsf_type:
-        parts.append(_U64.pack(tsf))
+        parts.append(c.pack_u64(tsf))
     parts.append(payload)
     if trailer is not None:
-        parts.append(_U32.pack(trailer))
+        parts.append(c.u32.pack(trailer))
     body = b"".join(parts)
     size_words = 1 + len(body) // 4
     if size_words > 0xFFFF:
@@ -173,4 +240,4 @@ def build_signal_packet(
         | ((packet_count & 0xF) << 16)
         | size_words
     )
-    return _U32.pack(w0) + body
+    return c.u32.pack(w0) + body

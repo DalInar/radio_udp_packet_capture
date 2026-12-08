@@ -7,10 +7,20 @@ import tomllib
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
+from .vita49 import HeaderFormat
+
+#: payload_format -> (numpy dtype of each 16-bit value, Q comes before I).
 PAYLOAD_FORMATS = {
-    "int16_iq_be": ">i2",  # VITA 49 default: big-endian, I then Q
-    "int16_iq_le": "<i2",
+    "int16_iq_be": (">i2", False),  # VITA 49 standard: big-endian, I then Q
+    "int16_iq_le": ("<i2", False),  # little-endian 16-bit values, I then Q
+    # Each 32-bit sample word (I in the high half, Q in the low half) byte-
+    # swapped as a whole, as a little-endian CPU/FPGA writing words would:
+    # on the wire that is Q (little-endian) then I (little-endian).
+    "int16_qi_le": ("<i2", True),
+    "int16_qi_be": (">i2", True),
 }
+
+WORD64_ORDERS = {"msw_first": True, "lsw_first": False}
 
 
 @dataclass
@@ -51,6 +61,11 @@ class Config:
 
     history_seconds: float = 4.0
     expected_packets_per_second: int = 10_000
+    #: Byte order of each 32-bit header/trailer word: "big" (VITA 49) or "little".
+    header_byte_order: str = "big"
+    #: Word order of 64-bit header fields (TSF, class ID): "msw_first" (VITA 49)
+    #: or "lsw_first" (true little-endian 64-bit values).
+    word64_order: str = "msw_first"
     payload_format: str = "int16_iq_be"
     #: Sample rate for timestamp alignment. None = estimate from packet timestamps.
     sample_rate_hz: float | None = None
@@ -77,7 +92,15 @@ class Config:
 
     @property
     def payload_dtype(self) -> str:
-        return PAYLOAD_FORMATS[self.payload_format]
+        return PAYLOAD_FORMATS[self.payload_format][0]
+
+    @property
+    def payload_swap_iq(self) -> bool:
+        return PAYLOAD_FORMATS[self.payload_format][1]
+
+    @property
+    def header_format(self) -> HeaderFormat:
+        return HeaderFormat(self.header_byte_order, WORD64_ORDERS[self.word64_order])
 
     def validate(self) -> None:
         if not self.ports:
@@ -86,6 +109,10 @@ class Config:
             raise ValueError("ports must be unique")
         if self.payload_format not in PAYLOAD_FORMATS:
             raise ValueError(f"payload_format must be one of {sorted(PAYLOAD_FORMATS)}")
+        if self.header_byte_order not in ("big", "little"):
+            raise ValueError("header_byte_order must be 'big' or 'little'")
+        if self.word64_order not in WORD64_ORDERS:
+            raise ValueError(f"word64_order must be one of {sorted(WORD64_ORDERS)}")
         for name in ("ports_per_receiver", "ports_per_parser", "raw_ring_slots"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1")
